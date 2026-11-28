@@ -1,0 +1,7 @@
+# Warna aksen (chip filter, sakelar) = biru, bukan merah bawaan: merah dipakai khusus untuk "turun".
+# Terang dan gelap dibuat terpisah supaya dashboard mengikuti pengaturan tema perangkat.
+[theme.light]
+primaryColor = "#257de0"
+
+[theme.dark]
+primaryColor = "#338ced"

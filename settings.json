@@ -1,0 +1,47 @@
+{
+  "keywords": [
+    "vtuber model",
+    "vtuber rigging",
+    "pngtuber",
+    "twitch overlay",
+    "anime illustration",
+    "children's book illustration"
+  ],
+  "keywords_cadangan": [
+    "custom character design",
+    "vtuber avatar",
+    "stream emotes",
+    "character reference sheet",
+    "storybook illustration"
+  ],
+  "platform_harian": ["etsy", "vgen", "fiverr", "upwork"],
+  "platforms": {
+    "etsy":   {"domains": ["etsy.com"],   "query": "{keyword} etsy listings price best selling trending"},
+    "vgen":   {"domains": ["vgen.co"],    "query": "{keyword} vgen commission price"},
+    "fiverr": {"domains": ["fiverr.com"], "query": "{keyword} fiverr gig price starting at"},
+    "upwork": {"domains": ["upwork.com"], "query": "{keyword} upwork freelancer hourly rate"},
+    "web":    {"domains": [],             "query": "{keyword} trend demand 2026"}
+  },
+  "keyword_baru": {
+    "niche": [
+      "VTuber PNGTuber and streamer assets",
+      "anime character art commissions",
+      "children's book illustration"
+    ],
+    "domains": ["etsy.com", "vgen.co", "fiverr.com"],
+    "query": "trending popular bestselling {niche}"
+  },
+  "tren": {
+    "tajam_persen": 20,
+    "stabil_persen": 5,
+    "min_listing_berharga": 5,
+    "toleransi_hari_7": 1,
+    "toleransi_hari_30": 3
+  },
+  "batas_kredit_bulanan": 1000,
+  "peringatan_kredit_bulanan": 800,
+  "jeda_antar_pekerjaan_detik": 4,
+  "max_searches_per_day": 25,
+  "tavily_search_depth": "basic",
+  "gemini_model": "gemini-3.5-flash-lite"
+}
