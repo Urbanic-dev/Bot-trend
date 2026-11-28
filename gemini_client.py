@@ -331,23 +331,30 @@ def cari_keyword_baru(niche, hasil_tavily, sudah_dipantau, pengaturan):
     return periksa_keyword_baru(mentah, hasil_tavily, sudah_dipantau)
 
 
+def _dasar(keyword):
+    """Bentuk dasar untuk membandingkan keyword: 'Anime Commissions' dan 'anime commission' dianggap sama.
+    # ponytail: hanya membuang 's' di akhir kata (bukan 'ss'/kata pendek). Kata tak beraturan (misal 'children') tidak ditangani."""
+    kata = rapikan(keyword).split()
+    return " ".join(k[:-1] if k.endswith("s") and not k.endswith("ss") and len(k) > 3 else k for k in kata)
+
+
 def periksa_keyword_baru(mentah, hasil_tavily, sudah_dipantau):
     """Keyword baru hanya diterima kalau: link ada di hasil Tavily, kutipan ada di isinya, dan keyword tertulis di kutipan."""
     isi_per_url = {h["url"]: rapikan(h.get("title", "") + " " + (h.get("content") or ""))
                    for h in hasil_tavily.get("results", [])}
-    catatan, diterima, terlihat = [], [], {rapikan(k) for k in sudah_dipantau}
+    catatan, diterima, terlihat = [], [], {_dasar(k) for k in sudah_dipantau}
     for n, item in enumerate(mentah.get("keyword_baru") or [], start=1):
         if not isinstance(item, dict) or not isinstance(item.get("keyword"), str):
             continue
         kw = rapikan(item["keyword"])
-        if kw in terlihat or not 2 <= len(kw.split()) <= 5:
-            continue
+        if _dasar(kw) in terlihat or not 2 <= len(kw.split()) <= 5:
+            continue  # sudah dipantau / kembar (tunggal vs jamak) / terlalu pendek atau panjang
         kutipan = _sumber_sah(item, isi_per_url, catatan, f"keyword baru {n}")
         if not kutipan:
             continue
         if kw not in kutipan:
             catatan.append(f"keyword baru {n}: '{kw}' tidak tertulis di kutipan -> dibuang")
             continue
-        terlihat.add(kw)
+        terlihat.add(_dasar(kw))
         diterima.append({"keyword": kw, "sumber_url": item["sumber_url"], "kutipan": item["kutipan"]})
     return diterima, catatan

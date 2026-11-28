@@ -68,3 +68,12 @@ assert [x["keyword"] for x in ok] == ["chibi vtuber model"], ok
 print("Pengecekan keyword baru LOLOS.")
 assert _jenis("$6.92", 6.92, None) == "tetap"   # jenis kosong dari Gemini diisi oleh kode
 print("Pengecekan jenis_harga kosong LOLOS.")
+
+# --- keyword baru: bentuk tunggal/jamak dianggap sama (dengan yang sudah dipantau, dan antar-kandidat)
+t4 = {"results": [{"url": "https://e.com/y", "title": "", "content": "anime art commissions, anime art commission, vtuber models, glass art, chibi emotes"}]}
+def _kw(k): return {"keyword": k, "sumber_url": "https://e.com/y", "kutipan": k}
+m4 = {"keyword_baru": [_kw("anime art commissions"), _kw("anime art commission"), _kw("vtuber models"),
+                       _kw("glass art"), _kw("chibi emotes")]}
+ok4, _ = periksa_keyword_baru(m4, t4, ["vtuber model"])
+assert [x["keyword"] for x in ok4] == ["anime art commissions", "glass art", "chibi emotes"], ok4  # jamak/tunggal kembar & yang sudah dipantau dibuang
+print("Pengecekan tunggal/jamak LOLOS.")
