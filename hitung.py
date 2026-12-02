@@ -8,7 +8,40 @@ Aturan (angka-angkanya ada di settings.json -> "tren"):
     Jumlah listing yang diekstrak TIDAK dipakai: itu bisa berubah hanya karena Gemini menulis lebih sedikit/banyak.
   - Sampel harus cukup (min_listing_berharga) di kedua hari, kalau tidak hasilnya "data kurang" (tidak ditebak).
 """
+import re
+
 import pandas as pd
+
+
+def parse_keywords(teks, maks=10):
+    """
+    Pecah isian kotak cari jadi daftar keyword: dipisah koma, titik koma, atau baris baru. Huruf kecil, spasi dirapikan,
+    keyword kembar digabung (urutan pertama dipertahankan), tiap keyword maksimal 80 karakter.
+    Mengembalikan (daftar maksimal `maks` keyword, jumlah keyword yang dibuang karena melebihi batas).
+    """
+    hasil, terlihat = [], set()
+    for bagian in re.split(r"[,;\n]+", teks or ""):
+        k = " ".join(bagian.lower().split())[:80]
+        if k and k not in terlihat:
+            terlihat.add(k)
+            hasil.append(k)
+    return hasil[:maks], max(0, len(hasil) - maks)
+
+
+def nama_toko_dari_isian(teks):
+    """
+    Terima nama toko ATAU link toko Etsy (mis. https://www.etsy.com/shop/NAMA?ref=x, etsy.com/id/shop/NAMA).
+    Mengembalikan (nama, None) atau (None, pesan galat).
+    """
+    t = (teks or "").strip()
+    if not t:
+        return None, "Ketik nama toko atau tempel link toko dulu."
+    if re.search(r"etsy\.com|^https?://", t, re.I):
+        m = re.search(r"etsy\.com/(?:[a-z]{2}(?:-[a-z]{2})?/)?shop/([A-Za-z0-9_-]+)", t, re.I)
+        if m:
+            return m.group(1), None
+        return None, "Itu bukan link toko. Pakai link seperti etsy.com/shop/NAMA (link listing belum didukung)."
+    return t, None
 
 
 def label_perubahan(persen, tren):
@@ -201,6 +234,88 @@ def ringkasan_etsy(df, tren):
     return pd.DataFrame(baris)
 
 
+# ---------------------------------------------------------------------------
+# Toko yang dipantau: penjualan, views, dan Health Check (semua dari angka PUBLIK API Etsy)
+# ---------------------------------------------------------------------------
+# terjual & views_total bersifat KUMULATIF, jadi yang berguna adalah selisih antar hari yang dicatat. Jarak antar catatan
+# maksimal 3 hari (lebih jauh = ada hari yang terlewat, selisihnya tidak adil dibagi rata), dibagi jumlah harinya.
+# Selisih negatif dibuang: angka kumulatif tidak mungkin turun, berarti salah baca atau Etsy mengoreksi.
+def selisih_harian(df, kolom, maks_jarak=3):
+    """df: tanggal, shop_id, <kolom>. Hasil: tanggal, shop_id, nilai = tambahan PER HARI dibanding catatan sebelumnya."""
+    keluar = []
+    d = df.dropna(subset=[kolom]).copy()
+    d["tanggal"] = pd.to_datetime(d["tanggal"])
+    for sid, g in d.sort_values("tanggal").groupby("shop_id"):
+        baris = list(zip(g.drop_duplicates("tanggal", keep="last")["tanggal"], g.drop_duplicates("tanggal", keep="last")[kolom]))
+        for (t0, v0), (t1, v1) in zip(baris, baris[1:]):
+            jarak = (t1 - t0).days
+            if 1 <= jarak <= maks_jarak and v1 - v0 >= 0:
+                keluar.append({"tanggal": t1, "shop_id": sid, "nilai": float(v1 - v0) / jarak})
+    return pd.DataFrame(keluar, columns=["tanggal", "shop_id", "nilai"])
+
+
+def peringkat_penjualan(df, nama_toko):
+    """Penjualan baru per hari untuk catatan terbaru tiap toko, terbesar dulu. nama_toko = {shop_id: nama}."""
+    s = selisih_harian(df, "terjual")
+    if s.empty:
+        return pd.DataFrame(columns=["shop_id", "nama", "tanggal", "nilai"])
+    akhir = s.sort_values("tanggal").groupby("shop_id").tail(1).copy()
+    akhir["nama"] = akhir["shop_id"].map(nama_toko)
+    return akhir.sort_values("nilai", ascending=False).reset_index(drop=True)[["shop_id", "nama", "tanggal", "nilai"]]
+
+
+def tren_views(df, shop_id, hari=28, min_hari=7):
+    """
+    Views baru per hari untuk satu toko: `hari` hari terakhir vs `hari` hari sebelumnya.
+    Mengembalikan dict: sekarang/sebelum (DataFrame hari_ke, nilai), total_*, n_* (jumlah hari berisi data) dan persen
+    (None = data kurang: tiap jendela butuh minimal `min_hari` hari berisi data).
+    """
+    s = selisih_harian(df[df["shop_id"] == shop_id], "views_total")
+    kosong = pd.DataFrame(columns=["hari_ke", "nilai"])
+    if s.empty:
+        return {"sekarang": kosong, "sebelum": kosong, "total_sekarang": None, "total_sebelum": None,
+                "n_sekarang": 0, "n_sebelum": 0, "persen": None}
+    akhir = s["tanggal"].max()
+    batas = akhir - pd.Timedelta(days=hari)
+    a = s[s["tanggal"] > batas].copy()
+    b = s[(s["tanggal"] <= batas) & (s["tanggal"] > batas - pd.Timedelta(days=hari))].copy()
+    a["hari_ke"] = (a["tanggal"] - batas).dt.days
+    b["hari_ke"] = (b["tanggal"] - (batas - pd.Timedelta(days=hari))).dt.days
+    ta, tb = float(a["nilai"].sum()), float(b["nilai"].sum())
+    cukup = len(a) >= min_hari and len(b) >= min_hari
+    return {"sekarang": a[["hari_ke", "nilai"]], "sebelum": b[["hari_ke", "nilai"]], "total_sekarang": ta,
+            "total_sebelum": tb if len(b) else None, "n_sekarang": len(a), "n_sebelum": len(b),
+            "persen": persen(ta, tb) if cukup else None}
+
+
+def cek_kesehatan(listings, tag_target=13, judul_min=40):
+    """
+    Health Check listing satu toko (aturan tetap, bukan AI): tag kurang dari `tag_target`, ada tag satu kata
+    (tanpa spasi), judul lebih pendek dari `judul_min` karakter. Mengembalikan jumlah per jenis dan daftar
+    perbaikan prioritas (listing dengan masalah terbanyak dulu, lalu yang views-nya terbesar).
+    """
+    perbaikan = []
+    n_kurang = n_satu = n_pendek = 0
+    for x in listings:
+        tags = [str(t).strip() for t in x.get("tags") or [] if str(t).strip()]
+        masalah = []
+        if len(tags) < tag_target:
+            masalah.append(f"tag kurang ({len(tags)} dari {tag_target})")
+            n_kurang += 1
+        satu = [t for t in tags if " " not in t]
+        if satu:
+            masalah.append(f"{len(satu)} tag satu kata")
+            n_satu += 1
+        if len((x.get("judul") or "").strip()) < judul_min:
+            masalah.append("judul pendek")
+            n_pendek += 1
+        if masalah:
+            perbaikan.append({"judul": x.get("judul"), "url": x.get("url"), "views": x.get("views") or 0, "masalah": masalah})
+    perbaikan.sort(key=lambda p: (-len(p["masalah"]), -p["views"]))
+    return {"n_listing": len(listings), "tag_kurang": n_kurang, "tag_satu_kata": n_satu, "judul_pendek": n_pendek,
+            "listing_bermasalah": len(perbaikan), "perbaikan": perbaikan}
+
+
 # Cek keyword sekali jalan: "views per hari" = views / umur listing. Tidak butuh riwayat, jadi bisa langsung dibandingkan.
 # Listing yang umurnya < min_umur_hari tidak dipakai (views-nya belum sempat terkumpul, hasilnya menyesatkan).
 def views_per_hari(daftar, sekarang, min_umur_hari=30, min_listing=5):
@@ -224,14 +339,25 @@ def ringkas_keyword(total, daftar, sekarang):
             "harga_tengah": float(pd.Series(harga).median()) if harga else None}
 
 
-def tag_terkait(daftar, keyword, top=12):
-    """Tag yang paling sering dipakai listing teratas: [(tag, jumlah listing)]. Tag yang sama dengan keyword dibuang."""
-    hitung_tag = {}
-    for x in daftar:
+def filter_baru(daftar, sekarang, maks_hari=7):
+    """Hanya listing yang PRODUKNYA dibuat dalam `maks_hari` hari terakhir (`dibuat` = waktu pembuatan asli, detik sejak 1970)."""
+    batas = sekarang - maks_hari * 86400
+    return [x for x in daftar if x.get("dibuat") and batas <= x["dibuat"] <= sekarang + 3600]
+
+
+def tag_terkait(daftar, keyword, top=12, per_toko=False):
+    """
+    Tag yang paling sering dipakai listing: [(tag, jumlah)]. Tag yang sama dengan keyword dibuang.
+    per_toko=True menghitung jumlah TOKO berbeda yang memakai tag itu (bukan jumlah listing), supaya satu penjual yang
+    mengunggah puluhan listing bertag sama tidak mendominasi.
+    """
+    pemakai = {}
+    for i, x in enumerate(daftar):
+        siapa = (x.get("shop_id") or f"listing-{x.get('listing_id', i)}") if per_toko else i
         for t in {str(t).strip().lower() for t in x.get("tags") or []}:
             if t and t != keyword.strip().lower():
-                hitung_tag[t] = hitung_tag.get(t, 0) + 1
-    return sorted(hitung_tag.items(), key=lambda kv: (-kv[1], kv[0]))[:top]
+                pemakai.setdefault(t, set()).add(siapa)
+    return sorted(((t, len(v)) for t, v in pemakai.items()), key=lambda kv: (-kv[1], kv[0]))[:top]
 
 
 def label_populer(nilai, pembanding):

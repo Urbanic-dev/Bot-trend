@@ -130,6 +130,27 @@ DO $$ BEGIN
   END IF;
 END $$;
 
+-- Toko yang dipantau: satu "toko saya" (untuk Health Check dan Views Trend) dan beberapa pesaing.
+-- Catatan harian memakai angka PUBLIK dari API Etsy (tanpa login). terjual & views bersifat kumulatif.
+CREATE TABLE IF NOT EXISTS toko_pantau (
+  shop_id     BIGINT PRIMARY KEY,
+  nama        TEXT NOT NULL,
+  peran       TEXT NOT NULL CHECK (peran IN ('saya', 'pesaing')),
+  dibuat_pada TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS satu_toko_saya ON toko_pantau (peran) WHERE peran = 'saya';
+CREATE TABLE IF NOT EXISTS toko_harian (
+  tanggal               DATE NOT NULL,
+  shop_id               BIGINT NOT NULL REFERENCES toko_pantau(shop_id) ON DELETE CASCADE,
+  terjual               BIGINT,                              -- total terjual sepanjang masa
+  ulasan                INT,
+  favorit_toko          INT,
+  listing_aktif         INT,
+  views_total           BIGINT,                              -- jumlah views semua listing aktif (hanya "toko saya")
+  favorit_listing_total BIGINT,
+  PRIMARY KEY (tanggal, shop_id)
+);
+
 -- Ringkasan per hari tiap keyword (riwayat tren).
 CREATE TABLE IF NOT EXISTS etsy_ringkasan (
   tanggal        DATE NOT NULL,                              -- tanggal WIB
@@ -351,16 +372,39 @@ def catat_keyword(daftar_id, keyword, catatan):
                   ((catatan or "").strip()[:2000] or None, daftar_id, keyword))
 
 
+def _upsert_ringkasan(c, keyword, r):
+    c.execute(
+        """INSERT INTO etsy_ringkasan (tanggal, keyword, total_listing, views_per_hari, favorit_tengah, harga_tengah, n_listing)
+           VALUES (%s, %s, %s, %s, %s, %s, %s)
+           ON CONFLICT (tanggal, keyword) DO UPDATE SET total_listing = EXCLUDED.total_listing,
+             views_per_hari = EXCLUDED.views_per_hari, favorit_tengah = EXCLUDED.favorit_tengah,
+             harga_tengah = EXCLUDED.harga_tengah, n_listing = EXCLUDED.n_listing""",
+        (hari_ini(), keyword, r["total"], r["views_per_hari"], r["favorit_tengah"], r["harga_tengah"], r["n"]))
+
+
 def simpan_ringkasan(keyword, r):
     """Simpan ringkasan hari ini (hasil hitung.ringkas_keyword). Menyimpan ulang di hari yang sama MENGGANTI."""
     with koneksi() as c:
-        c.execute(
-            """INSERT INTO etsy_ringkasan (tanggal, keyword, total_listing, views_per_hari, favorit_tengah, harga_tengah, n_listing)
-               VALUES (%s, %s, %s, %s, %s, %s, %s)
-               ON CONFLICT (tanggal, keyword) DO UPDATE SET total_listing = EXCLUDED.total_listing,
-                 views_per_hari = EXCLUDED.views_per_hari, favorit_tengah = EXCLUDED.favorit_tengah,
-                 harga_tengah = EXCLUDED.harga_tengah, n_listing = EXCLUDED.n_listing""",
-            (hari_ini(), keyword, r["total"], r["views_per_hari"], r["favorit_tengah"], r["harga_tengah"], r["n"]))
+        _upsert_ringkasan(c, keyword, r)
+
+
+def simpan_banyak(daftar_id, ringkasan, maks):
+    """
+    Simpan banyak keyword ke satu daftar dalam SATU koneksi (jauh lebih cepat ke Neon). ringkasan = {keyword: hasil ringkas}.
+    Yang sudah ada diabaikan; yang tidak muat karena daftar penuh dilewati. Mengembalikan (tersimpan, tidak_muat).
+    """
+    tersimpan, penuh = [], []
+    with koneksi() as c:
+        ada = {r[0] for r in c.execute("SELECT keyword FROM isi_daftar WHERE daftar_id = %s", (daftar_id,)).fetchall()}
+        for kw, r in ringkasan.items():
+            if kw not in ada and len(ada) >= maks:
+                penuh.append(kw)
+                continue
+            c.execute("INSERT INTO isi_daftar (daftar_id, keyword) VALUES (%s, %s) ON CONFLICT DO NOTHING", (daftar_id, kw))
+            ada.add(kw)
+            _upsert_ringkasan(c, kw, r)
+            tersimpan.append(kw)
+    return tersimpan, penuh
 
 
 def riwayat_ringkasan(keywords):
@@ -369,6 +413,54 @@ def riwayat_ringkasan(keywords):
         return c.execute(
             "SELECT tanggal, keyword, total_listing, views_per_hari, favorit_tengah, harga_tengah, n_listing "
             "FROM etsy_ringkasan WHERE keyword = ANY(%s) ORDER BY tanggal", (list(keywords),)).fetchall()
+
+
+def toko_semua():
+    """[{shop_id, nama, peran}] toko yang dipantau; 'saya' paling atas."""
+    with koneksi() as c:
+        return [{"shop_id": i, "nama": n, "peran": p} for i, n, p in c.execute(
+            "SELECT shop_id, nama, peran FROM toko_pantau ORDER BY (peran = 'saya') DESC, dibuat_pada").fetchall()]
+
+
+def tambah_toko(toko, peran, maks_pesaing):
+    """Pantau satu toko (dict dari etsy_client.cari_toko). 'saya' hanya satu: yang baru menggantikan yang lama."""
+    with koneksi() as c:
+        ada = c.execute("SELECT peran FROM toko_pantau WHERE shop_id = %s", (toko["shop_id"],)).fetchone()
+        if ada:
+            raise DbError(f"Toko '{toko['nama']}' sudah dipantau (sebagai {ada[0]}).")
+        if peran == "saya":
+            c.execute("DELETE FROM toko_pantau WHERE peran = 'saya'")
+        elif c.execute("SELECT count(*) FROM toko_pantau WHERE peran = 'pesaing'").fetchone()[0] >= maks_pesaing:
+            raise DbError(f"Sudah {maks_pesaing} pesaing (batas). Hapus satu dulu.")
+        c.execute("INSERT INTO toko_pantau (shop_id, nama, peran) VALUES (%s, %s, %s)",
+                  (toko["shop_id"], toko["nama"], peran))
+
+
+def hapus_toko(shop_id):
+    with koneksi() as c:
+        c.execute("DELETE FROM toko_pantau WHERE shop_id = %s", (shop_id,))
+
+
+def simpan_toko_harian(shop_id, r):
+    """Catatan hari ini (dict: terjual, ulasan, favorit_toko, listing_aktif, views_total, favorit_listing_total).
+    Menyimpan ulang di hari yang sama MENGGANTI; angka yang tidak dikirim tidak menimpa yang sudah ada."""
+    with koneksi() as c:
+        c.execute(
+            """INSERT INTO toko_harian (tanggal, shop_id, terjual, ulasan, favorit_toko, listing_aktif, views_total, favorit_listing_total)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+               ON CONFLICT (tanggal, shop_id) DO UPDATE SET terjual = EXCLUDED.terjual, ulasan = EXCLUDED.ulasan,
+                 favorit_toko = EXCLUDED.favorit_toko, listing_aktif = EXCLUDED.listing_aktif,
+                 views_total = coalesce(EXCLUDED.views_total, toko_harian.views_total),
+                 favorit_listing_total = coalesce(EXCLUDED.favorit_listing_total, toko_harian.favorit_listing_total)""",
+            (hari_ini(), shop_id, r.get("terjual"), r.get("ulasan"), r.get("favorit_toko"), r.get("listing_aktif"),
+             r.get("views_total"), r.get("favorit_listing_total")))
+
+
+def riwayat_toko():
+    """Semua catatan harian toko yang masih dipantau: [(tanggal, shop_id, terjual, ulasan, favorit_toko, listing_aktif, views_total)]."""
+    with koneksi() as c:
+        return c.execute("SELECT tanggal, shop_id, terjual, ulasan, favorit_toko, listing_aktif, views_total "
+                         "FROM toko_harian ORDER BY tanggal").fetchall()
 
 
 def simpan_keyword_baru(niche, daftar):
