@@ -39,7 +39,8 @@
     "toleransi_hari_7": 1,
     "toleransi_hari_30": 3
   },
-  "etsy": {"jumlah_listing": 50, "maks_daftar_keyword": 20, "maks_daftar": 5},
+  "etsy": {"jumlah_listing": 50, "maks_daftar_keyword": 20, "maks_daftar": 5, "maks_pesaing": 10,
+           "kesehatan": {"tag_target": 13, "judul_min_karakter": 40}},
   "batas_kredit_bulanan": 1000,
   "peringatan_kredit_bulanan": 800,
   "jeda_antar_pekerjaan_detik": 4,

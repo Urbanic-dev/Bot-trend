@@ -149,6 +149,33 @@ def kerjakan_etsy(peng, hasil, gagal):
         time.sleep(1)  # Etsy membatasi 10 permintaan/detik; ini jauh di bawahnya
 
 
+def kerjakan_toko(hasil, gagal):
+    """Catat angka publik tiap toko yang dipantau (penjualan total, ulasan, favorit; untuk 'toko saya' juga total views listing)."""
+    if not (os.getenv("ETSY_KEYSTRING") and os.getenv("ETSY_SHARED_SECRET")):
+        return
+    try:
+        toko = db.toko_semua()
+    except db.DbError:
+        return
+    for t in toko:
+        print(f"- toko {t['peran']} | {t['nama']}")
+        try:
+            r = etsy_client.ambil_toko(t["shop_id"])
+            if t["peran"] == "saya":
+                lst = etsy_client.listing_toko(t["shop_id"])
+                r["views_total"] = sum(x["views"] or 0 for x in lst)
+                r["favorit_listing_total"] = sum(x["favorit"] or 0 for x in lst)
+            db.simpan_toko_harian(t["shop_id"], r)
+            print(f"   tersimpan: terjual {r['terjual']}, ulasan {r['ulasan']}"
+                  + (f", views listing {r['views_total']}" if "views_total" in r else ""))
+            hasil["ok"] += 1
+        except (etsy_client.EtsyError, requests.RequestException, db.DbError) as e:
+            print(f"   GAGAL (dilewati, lanjut ke berikutnya): {str(e).splitlines()[0]}")
+            hasil["gagal"] += 1
+            gagal.append(f"toko {t['nama']}: {str(e).splitlines()[0]}")
+        time.sleep(1)
+
+
 def main():
     peng = tavily_client.baca_pengaturan()
     batas_uji = int(sys.argv[sys.argv.index("--batas") + 1]) if "--batas" in sys.argv else None
@@ -168,6 +195,7 @@ def main():
     gagal = []
     if not batas_uji:  # --batas = uji coba Tavily saja
         kerjakan_etsy(peng, hasil, gagal)
+        kerjakan_toko(hasil, gagal)
     tavily_habis = False
     for item in pekerjaan:
         nama = "keyword baru" if item is None else f"{item[1]} | {item[0]}"

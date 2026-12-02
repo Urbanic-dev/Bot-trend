@@ -160,3 +160,69 @@ assert round(rk["views_per_hari"], 6) == 10
 assert tag_terkait(dl, "PNGTuber") == [("vtuber", 3), ("anime", 2)]   # huruf besar/spasi disamakan, tag = keyword dibuang
 assert ringkas_keyword(None, [], now) == {"total": None, "views_per_hari": None, "n": 0, "favorit_tengah": None, "harga_tengah": None}
 print("Ringkasan keyword LOLOS.")
+
+# --- listing baru (produk dibuat <= 7 hari), bukan sekadar baru diperpanjang
+from hitung import filter_baru
+
+ls = [{"id": 1, "dibuat": now - 1 * DAY}, {"id": 2, "dibuat": now - 7 * DAY}, {"id": 3, "dibuat": now - 7 * DAY - 60},
+      {"id": 4, "dibuat": now - 400 * DAY}, {"id": 5, "dibuat": None}, {"id": 6}, {"id": 7, "dibuat": now + 10 * DAY}]
+assert [x["id"] for x in filter_baru(ls, now, 7)] == [1, 2]        # tepat 7 hari masuk; lebih tua, kosong, dan "dari masa depan" tidak
+assert filter_baru([], now) == [] and [x["id"] for x in filter_baru(ls, now, 500)] == [1, 2, 3, 4]
+spam = [{"listing_id": i, "shop_id": 1, "tags": ["anime art card", "x"]} for i in range(5)] \
+     + [{"listing_id": 10, "shop_id": 2, "tags": ["Anime Art Card"]}, {"listing_id": 11, "shop_id": 3, "tags": ["lain"]},
+        {"listing_id": 12, "tags": ["lain"]}, {"listing_id": 13, "tags": ["lain"]}]         # dua listing tanpa shop_id: dihitung terpisah
+assert tag_terkait(spam, "", per_toko=False) == [("anime art card", 6), ("x", 5), ("lain", 3)]   # per listing: satu penjual mendominasi
+assert tag_terkait(spam, "", per_toko=True) == [("lain", 3), ("anime art card", 2), ("x", 1)]  # per toko: 5 listing satu toko = 1
+print("Listing baru LOLOS.")
+
+# --- pecah banyak keyword
+from hitung import parse_keywords
+
+assert parse_keywords("3d, Illustration ,PNGTuber") == (["3d", "illustration", "pngtuber"], 0)
+assert parse_keywords("a;b\nc,,  ,d") == (["a", "b", "c", "d"], 0)                       # pemisah campur, kosong dibuang
+assert parse_keywords("Vtuber   Model, vtuber model, VTUBER MODEL") == (["vtuber model"], 0)   # kembar & spasi ganda digabung
+assert parse_keywords("x" * 200)[0] == ["x" * 80]                                         # dipotong 80 karakter
+assert parse_keywords(",".join(f"k{i}" for i in range(13)), 10) == ([f"k{i}" for i in range(10)], 3)   # melebihi batas
+assert parse_keywords("") == ([], 0) and parse_keywords(None) == ([], 0) and parse_keywords(" , ;") == ([], 0)
+assert parse_keywords("pngtuber") == (["pngtuber"], 0)                                    # satu keyword tetap satu
+print("Banyak keyword LOLOS.")
+
+# --- toko: selisih harian, peringkat, tren views, health check
+from hitung import cek_kesehatan, peringkat_penjualan, selisih_harian, tren_views
+
+D = pd.Timestamp("2026-12-01")
+def t(n):
+    return D + pd.Timedelta(days=n)
+rows = [{"tanggal": t(0), "shop_id": 1, "terjual": 100}, {"tanggal": t(1), "shop_id": 1, "terjual": 110},
+        {"tanggal": t(2), "shop_id": 1, "terjual": 110}, {"tanggal": t(5), "shop_id": 1, "terjual": 130},      # jarak 3 hari: dibagi rata
+        {"tanggal": t(11), "shop_id": 1, "terjual": 200},                                                      # jarak 6 hari: dilewati
+        {"tanggal": t(0), "shop_id": 2, "terjual": 50}, {"tanggal": t(1), "shop_id": 2, "terjual": 40},        # turun: dibuang
+        {"tanggal": t(1), "shop_id": 3, "terjual": 5}, {"tanggal": t(2), "shop_id": 3, "terjual": 305}]
+sel = selisih_harian(pd.DataFrame(rows), "terjual")
+s1 = sel[sel["shop_id"] == 1].sort_values("tanggal")
+assert [round(v, 3) for v in s1["nilai"]] == [10.0, 0.0, round(20 / 3, 3)] and 2 not in set(sel["shop_id"])
+pr = peringkat_penjualan(pd.DataFrame(rows), {1: "A", 2: "B", 3: "C"})
+assert list(pr["nama"]) == ["C", "A"] and pr.loc[0, "nilai"] == 300 and round(pr.loc[1, "nilai"], 3) == round(20 / 3, 3)
+assert peringkat_penjualan(pd.DataFrame(columns=["tanggal", "shop_id", "terjual"]), {}).empty
+
+# views: 56 hari, +5/hari di 28 hari pertama dan +10/hari di 28 hari terakhir -> naik 100%
+views, total = [], 0
+for n in range(57):
+    total += 5 if n <= 28 else 10
+    views.append({"tanggal": t(n), "shop_id": 1, "views_total": total})
+tv = tren_views(pd.DataFrame(views), 1)
+assert tv["total_sekarang"] == 280 and tv["total_sebelum"] == 140 and round(tv["persen"]) == 100
+assert tv["n_sekarang"] == 28 and tv["n_sebelum"] == 28
+tv2 = tren_views(pd.DataFrame(views[-20:]), 1)                     # hanya 19 hari: jendela sebelumnya kosong -> data kurang
+assert tv2["persen"] is None and tv2["total_sebelum"] is None and tv2["n_sekarang"] == 19
+assert tren_views(pd.DataFrame(views), 99)["persen"] is None       # toko tanpa data
+
+bagus = {"judul": "x" * 50, "url": "u1", "views": 10, "tags": [f"tag {i}" for i in range(13)]}
+buruk = {"judul": "pendek", "url": "u2", "views": 5, "tags": ["satu", "dua kata"]}
+sedang = {"judul": "y" * 45, "url": "u3", "views": 999, "tags": [f"tag {i}" for i in range(12)] + ["kata"]}   # 13 tag, 1 satu kata
+kh = cek_kesehatan([bagus, buruk, sedang, {"judul": None, "url": "u4", "views": None, "tags": None}], 13, 40)
+assert (kh["tag_kurang"], kh["tag_satu_kata"], kh["judul_pendek"], kh["listing_bermasalah"]) == (2, 2, 2, 3)
+assert [p["url"] for p in kh["perbaikan"]] == ["u2", "u4", "u3"]   # masalah terbanyak dulu, lalu views terbesar
+assert kh["perbaikan"][0]["masalah"] == ["tag kurang (2 dari 13)", "1 tag satu kata", "judul pendek"]
+assert cek_kesehatan([bagus])["listing_bermasalah"] == 0 and cek_kesehatan([])["n_listing"] == 0
+print("Toko LOLOS.")
