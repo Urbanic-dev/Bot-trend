@@ -102,11 +102,35 @@ CREATE TABLE IF NOT EXISTS etsy_listing (
   UNIQUE (tanggal, keyword, listing_id)
 );
 
--- Daftar keyword yang disimpan pengguna (seperti "Keyword List" di eRank) dan ringkasannya per hari (riwayat tren).
-CREATE TABLE IF NOT EXISTS keyword_tersimpan (
-  keyword     TEXT PRIMARY KEY,
-  dibuat_pada TIMESTAMPTZ NOT NULL DEFAULT now()
+-- Keyword List (seperti eRank): beberapa daftar, tiap daftar punya catatan, tiap keyword di dalamnya juga.
+-- Keyword yang sama boleh ada di beberapa daftar. Menghapus daftar ikut menghapus isinya.
+CREATE TABLE IF NOT EXISTS daftar_keyword (
+  id          BIGSERIAL PRIMARY KEY,
+  nama        TEXT NOT NULL CHECK (btrim(nama) <> ''),
+  catatan     TEXT,
+  dibuat_pada TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE (nama)
 );
+CREATE TABLE IF NOT EXISTS isi_daftar (
+  daftar_id   BIGINT NOT NULL REFERENCES daftar_keyword(id) ON DELETE CASCADE,
+  keyword     TEXT NOT NULL,
+  catatan     TEXT,
+  dibuat_pada TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (daftar_id, keyword)
+);
+-- Migrasi satu kali dari tabel lama (satu daftar tanpa nama), lalu tabel lama dihapus.
+DO $$ BEGIN
+  IF to_regclass('keyword_tersimpan') IS NOT NULL THEN
+    INSERT INTO daftar_keyword (nama) SELECT 'Daftar saya'
+      WHERE EXISTS (SELECT 1 FROM keyword_tersimpan) AND NOT EXISTS (SELECT 1 FROM daftar_keyword);
+    INSERT INTO isi_daftar (daftar_id, keyword, dibuat_pada)
+      SELECT d.id, k.keyword, k.dibuat_pada FROM keyword_tersimpan k CROSS JOIN daftar_keyword d
+      WHERE d.nama = 'Daftar saya' ON CONFLICT DO NOTHING;
+    DROP TABLE keyword_tersimpan;
+  END IF;
+END $$;
+
+-- Ringkasan per hari tiap keyword (riwayat tren).
 CREATE TABLE IF NOT EXISTS etsy_ringkasan (
   tanggal        DATE NOT NULL,                              -- tanggal WIB
   keyword        TEXT NOT NULL,
@@ -245,22 +269,86 @@ def simpan_etsy(keyword, daftar):
 
 
 def daftar_keyword():
+    """Semua keyword yang ada di daftar mana pun (tanpa kembar). Dipakai bot harian untuk menentukan apa yang diperbarui."""
     with koneksi() as c:
-        return [r[0] for r in c.execute("SELECT keyword FROM keyword_tersimpan ORDER BY dibuat_pada").fetchall()]
+        return [r[0] for r in c.execute("SELECT keyword FROM isi_daftar GROUP BY keyword ORDER BY min(dibuat_pada)").fetchall()]
 
 
-def simpan_keyword(keyword, maks):
-    """Tambah ke daftar. Daftar yang penuh ditolak dengan pesan ramah; keyword yang sudah ada diabaikan."""
+def daftar_semua():
+    """[{id, nama, catatan, jumlah}] semua daftar, urut dibuat."""
     with koneksi() as c:
-        ada = c.execute("SELECT 1 FROM keyword_tersimpan WHERE keyword = %s", (keyword,)).fetchone()
-        if not ada and c.execute("SELECT count(*) FROM keyword_tersimpan").fetchone()[0] >= maks:
-            raise DbError(f"Daftar penuh ({maks} keyword). Hapus satu dulu.")
-        c.execute("INSERT INTO keyword_tersimpan (keyword) VALUES (%s) ON CONFLICT DO NOTHING", (keyword,))
+        return [{"id": i, "nama": n, "catatan": ct, "jumlah": j} for i, n, ct, j in c.execute(
+            """SELECT d.id, d.nama, d.catatan, count(k.keyword) FROM daftar_keyword d
+               LEFT JOIN isi_daftar k ON k.daftar_id = d.id GROUP BY d.id ORDER BY d.dibuat_pada, d.id""").fetchall()]
 
 
-def hapus_keyword(daftar):
+def buat_daftar(nama, maks):
+    """Buat daftar baru dan kembalikan id-nya. Nama kosong, kembar, atau melebihi batas ditolak dengan pesan ramah."""
+    nama = " ".join((nama or "").split())
+    if not nama:
+        raise DbError("Nama daftar tidak boleh kosong.")
     with koneksi() as c:
-        c.execute("DELETE FROM keyword_tersimpan WHERE keyword = ANY(%s)", (list(daftar),))
+        if c.execute("SELECT count(*) FROM daftar_keyword").fetchone()[0] >= maks:
+            raise DbError(f"Sudah ada {maks} daftar (batas). Hapus satu dulu.")
+        try:
+            return c.execute("INSERT INTO daftar_keyword (nama) VALUES (%s) RETURNING id", (nama[:60],)).fetchone()[0]
+        except psycopg.errors.UniqueViolation:
+            raise DbError(f"Sudah ada daftar bernama '{nama}'.")
+
+
+def ubah_daftar(daftar_id, nama=None, catatan=None):
+    """Ganti nama dan/atau catatan daftar (catatan boleh dikosongkan)."""
+    with koneksi() as c:
+        if nama is not None:
+            nama = " ".join(nama.split())
+            if not nama:
+                raise DbError("Nama daftar tidak boleh kosong.")
+            try:
+                c.execute("UPDATE daftar_keyword SET nama = %s WHERE id = %s", (nama[:60], daftar_id))
+            except psycopg.errors.UniqueViolation:
+                raise DbError(f"Sudah ada daftar bernama '{nama}'.")
+        if catatan is not None:
+            c.execute("UPDATE daftar_keyword SET catatan = %s WHERE id = %s", (catatan.strip()[:2000] or None, daftar_id))
+
+
+def hapus_daftar(daftar_id):
+    with koneksi() as c:
+        c.execute("DELETE FROM daftar_keyword WHERE id = %s", (daftar_id,))
+
+
+def isi_daftar(daftar_id):
+    """[(keyword, catatan)] isi satu daftar, urut ditambahkan."""
+    with koneksi() as c:
+        return c.execute("SELECT keyword, catatan FROM isi_daftar WHERE daftar_id = %s ORDER BY dibuat_pada, keyword",
+                         (daftar_id,)).fetchall()
+
+
+def daftar_pemilik(keyword):
+    """Nama semua daftar yang memuat keyword ini."""
+    with koneksi() as c:
+        return [r[0] for r in c.execute(
+            "SELECT d.nama FROM isi_daftar k JOIN daftar_keyword d ON d.id = k.daftar_id WHERE k.keyword = %s "
+            "ORDER BY d.dibuat_pada", (keyword,)).fetchall()]
+
+
+def simpan_keyword(daftar_id, keyword, maks):
+    """Tambah keyword ke satu daftar. Daftar yang penuh ditolak dengan pesan ramah; yang sudah ada diabaikan."""
+    with koneksi() as c:
+        ada = c.execute("SELECT 1 FROM isi_daftar WHERE daftar_id = %s AND keyword = %s", (daftar_id, keyword)).fetchone()
+        if not ada and c.execute("SELECT count(*) FROM isi_daftar WHERE daftar_id = %s", (daftar_id,)).fetchone()[0] >= maks:
+            raise DbError(f"Daftar ini penuh ({maks} keyword). Hapus satu dulu atau pilih daftar lain.")
+        c.execute("INSERT INTO isi_daftar (daftar_id, keyword) VALUES (%s, %s) ON CONFLICT DO NOTHING", (daftar_id, keyword))
+
+
+def hapus_keyword(daftar_id, keywords):
+    with koneksi() as c:
+        c.execute("DELETE FROM isi_daftar WHERE daftar_id = %s AND keyword = ANY(%s)", (daftar_id, list(keywords)))
+
+
+def catat_keyword(daftar_id, keyword, catatan):
+    with koneksi() as c:
+        c.execute("UPDATE isi_daftar SET catatan = %s WHERE daftar_id = %s AND keyword = %s",
+                  ((catatan or "").strip()[:2000] or None, daftar_id, keyword))
 
 
 def simpan_ringkasan(keyword, r):

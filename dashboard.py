@@ -3,6 +3,8 @@ Halaman utama: Keyword Tool untuk Etsy (cek keyword + daftar keyword). Jalankan:
 Data langsung dari API resmi Etsy; semua penilaian dihitung hitung.py (kode biasa), bukan AI.
 Dashboard lengkap (VGen/Fiverr/Upwork, tren harian, impor CSV) disimpan di dashboard_lengkap.py.
 """
+import html
+import re
 import time
 
 import altair as alt
@@ -19,7 +21,8 @@ st.set_page_config(page_title="Keyword Tool Etsy", layout="wide")
 
 peng = tavily_client.baca_pengaturan()
 JUMLAH = peng["etsy"]["jumlah_listing"]
-MAKS_DAFTAR = peng["etsy"]["maks_daftar_keyword"]
+MAKS_DAFTAR = peng["etsy"]["maks_daftar_keyword"]      # keyword per daftar
+MAKS_DAFTAR_LIST = peng["etsy"]["maks_daftar"]          # jumlah daftar
 gelap = getattr(getattr(st.context, "theme", None), "type", "light") == "dark"
 BIRU = "#338ced" if gelap else "#257de0"      # warna Etsy di dashboard lengkap (sudah divalidasi)
 NETRAL = "#9c9c9c" if gelap else "#666666"
@@ -49,6 +52,11 @@ def pembanding_etsy(keywords, jumlah):
         except GALAT_ETSY:
             hasil[kw] = None
     return hasil
+
+
+def aman_md(teks):
+    """Nama buatan pengguna tampil apa adanya (garis bawah, bintang, dll tidak jadi format markdown)."""
+    return re.sub(r"([\\`*_{}\[\]()#+\-.!~|<>$])", r"\\\1", teks)
 
 
 def angka(v, desimal=0, awalan=""):
@@ -125,9 +133,9 @@ if klik and not kata_cari:
 
 try:
     siapkan_db()
-    db_ok, tersimpan = True, db.daftar_keyword()
+    db_ok, semua_daftar = True, db.daftar_semua()
 except db.DbError as e:
-    db_ok, tersimpan = False, []
+    db_ok, semua_daftar = False, []
     galat_db = str(e).splitlines()[0]
 
 
@@ -150,20 +158,29 @@ def tampil_hasil(kata):
     label, ikon, bawah = hitung.label_populer(skor, list(pemb_lain.values()))
 
     judul_kol, tombol_kol = st.columns([5, 2], vertical_alignment="center")
-    judul_kol.markdown(f'<div class="kw-judul">{kata}</div>', unsafe_allow_html=True)
-    sudah = kata in tersimpan
-    if tombol_kol.button("Hapus dari daftar" if sudah else "Simpan ke daftar", key="simpan_kw",
-                         icon=":material/bookmark_remove:" if sudah else ":material/bookmark_add:", disabled=not db_ok,
-                         width="stretch"):
-        try:
-            if sudah:
-                db.hapus_keyword([kata])
-            else:
-                db.simpan_keyword(kata, MAKS_DAFTAR)
+    judul_kol.markdown(f'<div class="kw-judul">{html.escape(kata)}</div>', unsafe_allow_html=True)
+    with tombol_kol.popover("Simpan ke daftar", icon=":material/bookmark_add:", disabled=not db_ok, width="stretch"):
+        BARU = -1
+        pilihan = {d["id"]: d["nama"] for d in semua_daftar}
+        if len(semua_daftar) < MAKS_DAFTAR_LIST:
+            pilihan[BARU] = "+ Daftar baru ..."
+        id_daftar = st.selectbox("Simpan ke", list(pilihan), format_func=pilihan.get, key="pilih_daftar_simpan")
+        nama_baru = st.text_input("Nama daftar baru", max_chars=60, key="nama_daftar_simpan") if id_daftar == BARU else None
+        if st.button("Simpan", type="primary", key="simpan_kw", width="stretch"):
+            try:
+                if id_daftar == BARU:
+                    id_daftar = db.buat_daftar(nama_baru, MAKS_DAFTAR_LIST)
+                db.simpan_keyword(id_daftar, kata, MAKS_DAFTAR)
                 db.simpan_ringkasan(kata, r)
-            st.rerun()
-        except db.DbError as e:
-            st.error(str(e).splitlines()[0])
+                st.session_state["pesan_simpan"] = f"'{kata}' disimpan. Lihat di tab Keyword List."
+                st.rerun()
+            except db.DbError as e:
+                st.error(str(e).splitlines()[0])
+    pemilik = db.daftar_pemilik(kata) if db_ok else []
+    if "pesan_simpan" in st.session_state:
+        st.success(st.session_state.pop("pesan_simpan"))
+    elif pemilik:
+        st.caption(f"Tersimpan di: {', '.join(pemilik)}")
 
     if bawah is None:
         st.info(f"{ikon} **{kata}: data kurang.** Terlalu sedikit listing yang cukup lama (min. 30 hari) untuk dinilai.")
@@ -184,7 +201,7 @@ def tampil_hasil(kata):
 
     with k2.container(border=True):
         st.markdown('<div class="kartu-judul">Riwayat yang kita catat</div>', unsafe_allow_html=True)
-        riw = pd.DataFrame(db.riwayat_ringkasan([kata]), columns=["tanggal", "keyword", "total", "vph", "fav", "harga", "n"]) if db_ok and sudah else pd.DataFrame()
+        riw = pd.DataFrame(db.riwayat_ringkasan([kata]), columns=["tanggal", "keyword", "total", "vph", "fav", "harga", "n"]) if db_ok and pemilik else pd.DataFrame()
         if riw.empty or len(riw) < 2:
             st.caption("Simpan keyword ini ke daftar, lalu bot mencatatnya tiap pagi. Grafik tren muncul setelah minimal 2 hari tercatat. "
                        "Etsy tidak menyediakan riwayat, jadi yang tampil hanya yang kita catat sendiri sejak keyword disimpan."
@@ -235,62 +252,135 @@ def tampil_hasil(kata):
                                     "url": st.column_config.LinkColumn("Sumber", display_text="buka di Etsy")})
 
 
-def tampil_daftar():
-    if not db_ok:
-        st.error(f"Daftar keyword butuh database, tapi tidak bisa dibuka: {galat_db}")
-        return
-    st.caption(f"{len(tersimpan)} dari {MAKS_DAFTAR} keyword. Cari keyword lalu klik **Simpan ke daftar**. "
-               "Bot memperbarui semua keyword di sini tiap pagi (06.00 WIB), dan kamu bisa memperbaruinya sendiri dengan tombol di bawah.")
-    if not tersimpan:
-        st.info("Daftar masih kosong. Cari sebuah keyword di atas, lalu klik **Simpan ke daftar**.")
-        return
-    riw = pd.DataFrame(db.riwayat_ringkasan(tersimpan), columns=["tanggal", "keyword", "total", "vph", "fav", "harga", "n"])
+def statistik_daftar(keywords):
+    """Tabel statistik terbaru + perubahan persaingan untuk sekumpulan keyword, dari riwayat harian yang tercatat."""
+    riw = pd.DataFrame(db.riwayat_ringkasan(keywords), columns=["tanggal", "keyword", "total", "vph", "fav", "harga", "n"])
     for k in ("total", "vph", "fav", "harga"):
         riw[k] = pd.to_numeric(riw[k].map(lambda v: None if v is None else float(v)), errors="coerce")
     riw["tanggal"] = pd.to_datetime(riw["tanggal"])
-    baris_tabel = []
-    for kw in tersimpan:
+    hasil = {}
+    for kw in keywords:
         g = riw[riw["keyword"] == kw].sort_values("tanggal")
         if g.empty:
-            baris_tabel.append({"Keyword": kw, "Persaingan": None, "Views/hari": None, "Favorit/listing": None,
-                                "Harga median (USD)": None, "Perubahan persaingan": "belum ada data", "Data per": None})
+            hasil[kw] = {"Persaingan": None, "Views/hari": None, "Favorit/listing": None, "Harga median (USD)": None,
+                         "Perubahan persaingan": "belum ada data", "Data per": None}
             continue
         akhir = g.iloc[-1]
         p = hitung.persen(akhir["total"], g.iloc[-2]["total"]) if len(g) > 1 else None
-        baris_tabel.append({"Keyword": kw, "Persaingan": akhir["total"], "Views/hari": akhir["vph"], "Favorit/listing": akhir["fav"],
-                            "Harga median (USD)": akhir["harga"],
-                            "Perubahan persaingan": "data kurang" if p is None or pd.isna(p) else f"{p:+.1f}%",
-                            "Data per": akhir["tanggal"]})
-    st.dataframe(pd.DataFrame(baris_tabel), hide_index=True, width="stretch", column_config={
-        "Persaingan": st.column_config.NumberColumn(format="%d"), "Views/hari": st.column_config.NumberColumn(format="%.1f"),
-        "Favorit/listing": st.column_config.NumberColumn(format="%d"),
-        "Harga median (USD)": st.column_config.NumberColumn(format="%.2f"),
-        "Data per": st.column_config.DateColumn(format="DD MMM YYYY")})
+        hasil[kw] = {"Persaingan": akhir["total"], "Views/hari": akhir["vph"], "Favorit/listing": akhir["fav"],
+                     "Harga median (USD)": akhir["harga"],
+                     "Perubahan persaingan": "data kurang" if p is None or pd.isna(p) else f"{p:+.1f}%",
+                     "Data per": akhir["tanggal"]}
+    return hasil
 
-    a, b = st.columns(2)
-    if a.button("Perbarui semua sekarang", icon=":material/refresh:", width="stretch"):
-        with st.spinner("Mengambil data terbaru dari Etsy ..."):
-            gagal = []
-            for kw in tersimpan:
-                try:
-                    total, dl = etsy_client.cari_keyword(kw, JUMLAH)
-                    db.simpan_ringkasan(kw, hitung.ringkas_keyword(total, dl, time.time()))
-                except GALAT_ETSY + (db.DbError,) as e:
-                    gagal.append(f"{kw}: {str(e).splitlines()[0]}")
-                time.sleep(0.3)
-        st.session_state["pesan_daftar"] = ("warning", "Sebagian gagal: " + "; ".join(gagal)) if gagal else ("success", "Data diperbarui.")
-        st.rerun()
-    with b.popover("Hapus keyword dari daftar", icon=":material/delete:", width="stretch"):
-        hapus = st.multiselect("Pilih keyword", tersimpan)
-        if st.button("Hapus yang dipilih", disabled=not hapus):
-            db.hapus_keyword(hapus)
-            st.rerun()
+
+def tampil_daftar():
+    if not db_ok:
+        st.error(f"Keyword List butuh database, tapi tidak bisa dibuka: {galat_db}")
+        return
     if "pesan_daftar" in st.session_state:
         jenis, teks = st.session_state.pop("pesan_daftar")
         getattr(st, jenis)(teks)
 
+    kiri_d, kanan_d = st.columns([1, 3.2], gap="large")
+    with kiri_d:
+        st.markdown('<div class="kartu-judul">Daftar</div>', unsafe_allow_html=True)
+        ids = [d["id"] for d in semua_daftar]
+        if "aktif_berikut" in st.session_state:                      # daftar yang baru dibuat langsung terpilih
+            st.session_state["daftar_aktif"] = st.session_state.pop("aktif_berikut")
+        if ids and st.session_state.get("daftar_aktif") not in ids:
+            st.session_state["daftar_aktif"] = ids[0]
+        nama = {d["id"]: f'{aman_md(d["nama"])} ({d["jumlah"]})' for d in semua_daftar}
+        if ids:
+            aktif = st.radio("Daftar", ids, format_func=nama.get, key="daftar_aktif", label_visibility="collapsed")
+        penuh = len(semua_daftar) >= MAKS_DAFTAR_LIST
+        with st.popover("Daftar baru", icon=":material/add:", disabled=penuh, width="stretch"):
+            nama_baru = st.text_input("Nama daftar", max_chars=60, key="nama_daftar_baru", placeholder="mis. Produk VTuber")
+            if st.button("Buat daftar", type="primary", key="buat_daftar"):
+                try:
+                    st.session_state["aktif_berikut"] = db.buat_daftar(nama_baru, MAKS_DAFTAR_LIST)
+                    st.session_state["pesan_daftar"] = ("success", f"Daftar '{' '.join(nama_baru.split())}' dibuat.")
+                    st.rerun()
+                except db.DbError as e:
+                    st.error(str(e).splitlines()[0])
+        st.caption(f"{len(semua_daftar)} dari {MAKS_DAFTAR_LIST} daftar" + (" (penuh)" if penuh else ""))
 
-tab_hasil, tab_daftar = st.tabs(["Hasil pencarian", f"Daftar keyword ({len(tersimpan)})"])
+    with kanan_d:
+        if not ids:
+            st.info("Belum ada daftar. Buat lewat **Daftar baru**, atau cari keyword lalu klik **Simpan ke daftar**.")
+            return
+        d = next(x for x in semua_daftar if x["id"] == aktif)
+        isi = db.isi_daftar(aktif)
+        judul_d, tombol_d = st.columns([4, 2], vertical_alignment="center")
+        judul_d.markdown(f'<div class="kw-judul">{html.escape(d["nama"])}</div>', unsafe_allow_html=True)
+        with tombol_d.popover("Ubah atau hapus daftar", icon=":material/edit:", width="stretch"):
+            nama_ubah = st.text_input("Nama daftar", value=d["nama"], max_chars=60, key=f"nama_{aktif}")
+            if st.button("Simpan nama", key=f"simpan_nama_{aktif}"):
+                try:
+                    db.ubah_daftar(aktif, nama=nama_ubah)
+                    st.rerun()
+                except db.DbError as e:
+                    st.error(str(e).splitlines()[0])
+            st.divider()
+            yakin = st.checkbox(f"Ya, hapus daftar ini beserta {len(isi)} keyword di dalamnya", key=f"yakin_{aktif}")
+            if st.button("Hapus daftar", disabled=not yakin, key=f"hapus_daftar_{aktif}"):
+                db.hapus_daftar(aktif)
+                st.session_state["pesan_daftar"] = ("success", f"Daftar '{d['nama']}' dihapus.")
+                st.rerun()
+
+        st.caption(f"{len(isi)} dari {MAKS_DAFTAR} keyword. Bot memperbarui semua keyword di daftar tiap pagi (06.00 WIB).")
+        with st.expander("Catatan daftar" + (" (ada isi)" if d["catatan"] else ""), expanded=bool(d["catatan"])):
+            catatan = st.text_area("Catatan", value=d["catatan"] or "", key=f"catatan_daftar_{aktif}", height=110,
+                                   max_chars=2000, label_visibility="collapsed",
+                                   placeholder="mis. rencana listing, harga target, ide judul ...")
+            if st.button("Simpan catatan", key=f"simpan_catatan_{aktif}"):
+                db.ubah_daftar(aktif, catatan=catatan)
+                st.session_state["pesan_daftar"] = ("success", "Catatan disimpan.")
+                st.rerun()
+
+        if not isi:
+            st.info("Daftar ini masih kosong. Cari sebuah keyword di atas, lalu klik **Simpan ke daftar** dan pilih daftar ini.")
+            return
+        keywords = [k for k, _ in isi]
+        stat = statistik_daftar(keywords)
+        asli = pd.DataFrame([{"Keyword": k, **stat[k], "Catatan": c or ""} for k, c in isi])
+        kunci = ["Keyword", "Persaingan", "Views/hari", "Favorit/listing", "Harga median (USD)", "Perubahan persaingan", "Data per"]
+        diedit = st.data_editor(asli, hide_index=True, width="stretch", disabled=kunci, key=f"editor_{aktif}",
+                                column_order=["Keyword", "Catatan"] + kunci[1:], column_config={
+            "Persaingan": st.column_config.NumberColumn(format="%d"), "Views/hari": st.column_config.NumberColumn(format="%.1f"),
+            "Favorit/listing": st.column_config.NumberColumn(format="%d"),
+            "Harga median (USD)": st.column_config.NumberColumn(format="%.2f"),
+            "Data per": st.column_config.DateColumn(format="DD MMM YYYY"),
+            "Catatan": st.column_config.TextColumn("Catatan", help="Klik sel untuk mengetik, lalu klik Simpan catatan keyword.", max_chars=2000)})
+
+        a, b, c = st.columns(3)
+        if a.button("Simpan catatan keyword", icon=":material/save:", width="stretch", key=f"simpan_ck_{aktif}"):
+            ubah = [(k, n) for k, n, o in zip(diedit["Keyword"], diedit["Catatan"], asli["Catatan"]) if (n or "") != (o or "")]
+            for k, n in ubah:
+                db.catat_keyword(aktif, k, n)
+            st.session_state["pesan_daftar"] = ("success", f"{len(ubah)} catatan disimpan." if ubah else "Tidak ada catatan yang berubah.")
+            st.rerun()
+        if b.button("Perbarui data daftar ini", icon=":material/refresh:", width="stretch", key=f"perbarui_{aktif}"):
+            with st.spinner("Mengambil data terbaru dari Etsy ..."):
+                gagal = []
+                for kw in keywords:
+                    try:
+                        total, dl = etsy_client.cari_keyword(kw, JUMLAH)
+                        db.simpan_ringkasan(kw, hitung.ringkas_keyword(total, dl, time.time()))
+                    except GALAT_ETSY + (db.DbError,) as e:
+                        gagal.append(f"{kw}: {str(e).splitlines()[0]}")
+                    time.sleep(0.3)
+            st.session_state["pesan_daftar"] = (("warning", "Sebagian gagal: " + "; ".join(gagal)) if gagal
+                                                else ("success", "Data diperbarui."))
+            st.rerun()
+        with c.popover("Hapus keyword dari daftar", icon=":material/delete:", width="stretch"):
+            hapus = st.multiselect("Pilih keyword", keywords, key=f"hapus_kw_{aktif}")
+            if st.button("Hapus yang dipilih", disabled=not hapus, key=f"hapus_kw_btn_{aktif}"):
+                db.hapus_keyword(aktif, hapus)
+                st.rerun()
+
+
+tab_hasil, tab_daftar = st.tabs(["Hasil pencarian", f"Keyword List ({len(semua_daftar)})"])
 with tab_hasil:
     if kata_cari:
         st.markdown('<div class="hasil"></div>', unsafe_allow_html=True)
