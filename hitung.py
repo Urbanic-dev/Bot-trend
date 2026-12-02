@@ -28,6 +28,22 @@ def parse_keywords(teks, maks=10):
     return hasil[:maks], max(0, len(hasil) - maks)
 
 
+def nama_toko_dari_isian(teks):
+    """
+    Terima nama toko ATAU link toko Etsy (mis. https://www.etsy.com/shop/NAMA?ref=x, etsy.com/id/shop/NAMA).
+    Mengembalikan (nama, None) atau (None, pesan galat).
+    """
+    t = (teks or "").strip()
+    if not t:
+        return None, "Ketik nama toko atau tempel link toko dulu."
+    if re.search(r"etsy\.com|^https?://", t, re.I):
+        m = re.search(r"etsy\.com/(?:[a-z]{2}(?:-[a-z]{2})?/)?shop/([A-Za-z0-9_-]+)", t, re.I)
+        if m:
+            return m.group(1), None
+        return None, "Itu bukan link toko. Pakai link seperti etsy.com/shop/NAMA (link listing belum didukung)."
+    return t, None
+
+
 def label_perubahan(persen, tren):
     """Ubah persen jadi (label, ikon). Ikon dipasang supaya makna tidak hanya bergantung pada warna."""
     if persen is None or pd.isna(persen):

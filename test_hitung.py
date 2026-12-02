@@ -187,6 +187,20 @@ assert parse_keywords("") == ([], 0) and parse_keywords(None) == ([], 0) and par
 assert parse_keywords("pngtuber") == (["pngtuber"], 0)                                    # satu keyword tetap satu
 print("Banyak keyword LOLOS.")
 
+# --- nama toko dari nama atau link
+from hitung import nama_toko_dari_isian
+
+for isian in ("HeartOfUA", "  HeartOfUA  ", "https://www.etsy.com/shop/HeartOfUA", "http://etsy.com/shop/HeartOfUA/",
+              "etsy.com/shop/HeartOfUA?ref=shop_profile#about", "https://www.etsy.com/id/shop/HeartOfUA",
+              "https://www.etsy.com/uk/shop/HeartOfUA/items", "HTTPS://WWW.ETSY.COM/SHOP/HeartOfUA", "https://www.etsy.com/en-gb/shop/HeartOfUA"):
+    assert nama_toko_dari_isian(isian) == ("HeartOfUA", None), isian
+assert nama_toko_dari_isian("https://www.etsy.com/shop/Toko_Ku-2")[0] == "Toko_Ku-2"            # garis bawah & strip valid
+assert nama_toko_dari_isian("")[0] is None and nama_toko_dari_isian(None)[0] is None and nama_toko_dari_isian("   ")[0] is None
+for bukan_toko in ("https://www.etsy.com/listing/123456/judul", "https://www.etsy.com/", "https://contoh.com/shop/abc", "etsy.com/market/pngtuber"):
+    nama, galat = nama_toko_dari_isian(bukan_toko)
+    assert nama is None and "bukan link toko" in galat, bukan_toko
+print("Nama toko dari link LOLOS.")
+
 # --- toko: selisih harian, peringkat, tren views, health check
 from hitung import cek_kesehatan, peringkat_penjualan, selisih_harian, tren_views
 
