@@ -1,0 +1,70 @@
+"""Klien Etsy Open API v3 (baca listing publik saja, tanpa login akun).
+
+Uji kunci:  python etsy_client.py
+Kunci dibaca dari .env dan TIDAK pernah dicetak.
+"""
+import os
+
+import requests
+from dotenv import load_dotenv
+
+load_dotenv()
+URL = "https://openapi.etsy.com/v3/application/listings/active"
+
+
+class EtsyError(Exception):
+    def __init__(self, pesan, kode=None):
+        super().__init__(pesan)
+        self.kode = kode
+
+
+def rapikan(x):
+    """Ambil hanya kolom yang kita pakai. Harga Etsy = amount / divisor (600/100 = $6,00)."""
+    h = x.get("price") or {}
+    harga = h["amount"] / h["divisor"] if h.get("amount") is not None and h.get("divisor") else None
+    return {"listing_id": x["listing_id"], "judul": x.get("title"), "url": x.get("url"), "harga": harga,
+            "mata_uang": h.get("currency_code"), "views": x.get("views"), "favorit": x.get("num_favorers"),
+            "dibuat": x.get("original_creation_timestamp") or x.get("created_timestamp"),  # detik sejak 1970
+            "tags": x.get("tags") or []}
+
+
+def cari_keyword(keyword, jumlah):
+    """(total listing aktif yang cocok di seluruh Etsy, `jumlah` listing teratas yang sudah dirapikan)."""
+    j = cari_listing(keyword, limit=jumlah)
+    return j.get("count"), [rapikan(x) for x in j.get("results", [])]
+
+
+def listing_teratas(keyword, jumlah):
+    """`jumlah` listing teratas (urutan relevansi Etsy) untuk satu keyword, sudah dirapikan."""
+    return cari_keyword(keyword, jumlah)[1]
+
+
+def cari_listing(keyword, limit=5):
+    """Ambil listing aktif untuk satu keyword. Mengembalikan jawaban Etsy: {"count": ..., "results": [...]}."""
+    kunci, rahasia = os.getenv("ETSY_KEYSTRING"), os.getenv("ETSY_SHARED_SECRET")
+    if not kunci or not rahasia:
+        raise EtsyError("ETSY_KEYSTRING / ETSY_SHARED_SECRET belum diisi di .env")
+    # Sejak 9 Feb 2026 Etsy meminta format keystring:secret.
+    r = requests.get(
+        URL,
+        headers={"x-api-key": f"{kunci}:{rahasia}"},
+        params={"keywords": keyword, "limit": limit, "sort_on": "score"},
+        timeout=30,
+    )
+    if r.status_code != 200:
+        raise EtsyError(f"Etsy menjawab {r.status_code}: {r.text[:200]}", r.status_code)
+    return r.json()
+
+
+if __name__ == "__main__":
+    try:
+        hasil = listing_teratas("vtuber avatar", 3)
+    except (EtsyError, requests.RequestException) as e:
+        print("GAGAL:", e)
+        if getattr(e, "kode", None) in (401, 403):
+            print("-> Kunci salah, atau status aplikasi masih pending. Cek 'Your Apps' di developer.etsy.com.")
+        raise SystemExit(1)
+    print(f"BERHASIL: {len(hasil)} listing diterima")
+    for x in hasil:
+        print("-", str(x["judul"])[:60], "| favorit:", x["favorit"], "| harga:", x["harga"], x["mata_uang"],
+              "| views:", x["views"])

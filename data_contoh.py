@@ -12,10 +12,19 @@ ARAH = [0.40, 0.12, 0.0, -0.10, -0.35, 0.03, 0.25, -0.02]
 HARGA_DASAR = {"etsy": 25, "vgen": 60, "fiverr": 35, "upwork": 45}
 
 
+def _terjual(produk, rnd, kw, pl, j, hari_ke, arah):
+    """Hanya VGen yang menampilkan 'terjual', berupa angka KUMULATIF yang naik dari hari ke hari (seperti aslinya)."""
+    if pl != "vgen":
+        return None
+    awal, laju = produk.setdefault((kw, pl, j), (rnd.randint(20, 600), rnd.uniform(0.1, 1.5) * (1 + arah)))
+    return round(awal + max(laju, 0) * hari_ke)
+
+
 def buat_contoh(keywords, platforms, jumlah_hari=45):
     rnd = random.Random(7)
     hari_ini = pd.Timestamp(datetime.now(timezone(timedelta(hours=7))).date())
     snap, lst, sid = [], [], 0
+    produk = {}  # (keyword, platform, nomor produk) -> (terjual awal, laju terjual per hari), tetap sepanjang waktu
     for i, (kw, pl) in enumerate((k, p) for k in keywords for p in platforms):
         arah = ARAH[i % len(ARAH)]
         for d in range(jumlah_hari, -1, -1):  # d = berapa hari yang lalu
@@ -36,7 +45,7 @@ def buat_contoh(keywords, platforms, jumlah_hari=45):
                 lst.append({"snapshot_id": sid, "judul": f"[CONTOH] {kw} #{j + 1}",
                             "harga": round(median * rnd.lognormvariate(0, 0.3), 2), "harga_asli": None,
                             "mata_uang": "USD", "jenis_harga": "tetap" if pl == "etsy" else "mulai_dari",
-                            "diskon_persen": None, "terjual": rnd.choice([None, rnd.randint(1, 500)]),
+                            "diskon_persen": None, "terjual": _terjual(produk, rnd, kw, pl, j, jumlah_hari - d, arah),
                             "rating": None, "jumlah_ulasan": None, "tanggal_listing": None,
                             "sumber_url": f"https://contoh.invalid/{pl}/{j + 1}", "kutipan": "data simulasi",
                             "label": "data nyata"})

@@ -35,9 +35,11 @@
     "tajam_persen": 20,
     "stabil_persen": 5,
     "min_listing_berharga": 5,
+    "min_produk_cocok": 3,
     "toleransi_hari_7": 1,
     "toleransi_hari_30": 3
   },
+  "etsy": {"jumlah_listing": 50, "maks_daftar_keyword": 20},
   "batas_kredit_bulanan": 1000,
   "peringatan_kredit_bulanan": 800,
   "jeda_antar_pekerjaan_detik": 4,

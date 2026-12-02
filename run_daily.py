@@ -11,8 +11,12 @@ import os
 import sys
 import time
 
+import requests
+
 import db
+import etsy_client
 import gemini_client
+import hitung
 import tavily_client
 from gemini_client import GeminiError
 from tavily_client import TavilyError
@@ -119,6 +123,32 @@ def kerjakan_keyword_baru(peng, keadaan):
     print(f"   {len(daftar)} kandidat tersimpan: {', '.join(x['keyword'] for x in daftar) or '-'}")
 
 
+def kerjakan_etsy(peng, hasil, gagal):
+    """Ambil listing teratas tiap keyword dari API resmi Etsy (tanpa kredit Tavily). Gagal 1 keyword tidak menghentikan yang lain."""
+    if not (os.getenv("ETSY_KEYSTRING") and os.getenv("ETSY_SHARED_SECRET")):
+        peringatan("Kunci Etsy (ETSY_KEYSTRING / ETSY_SHARED_SECRET) belum diisi: bagian Etsy API dilewati.")
+        return
+    try:
+        tersimpan = db.daftar_keyword()  # keyword dari "Daftar keyword" di dashboard ikut dipantau tiap hari
+    except db.DbError:
+        tersimpan = []
+    for kw in dict.fromkeys(peng["keywords"] + tersimpan):
+        print(f"- etsy API | {kw}")
+        try:
+            total, daftar = etsy_client.cari_keyword(kw, peng["etsy"]["jumlah_listing"])
+            if not daftar:
+                raise etsy_client.EtsyError("Etsy tidak memberi listing untuk keyword ini.")
+            db.simpan_etsy(kw, daftar)
+            db.simpan_ringkasan(kw, hitung.ringkas_keyword(total, daftar, time.time()))
+            print(f"   tersimpan: {len(daftar)} listing, persaingan {total}")
+            hasil["ok"] += 1
+        except (etsy_client.EtsyError, requests.RequestException, db.DbError) as e:
+            print(f"   GAGAL (dilewati, lanjut ke berikutnya): {str(e).splitlines()[0]}")
+            hasil["gagal"] += 1
+            gagal.append(f"etsy API | {kw}: {str(e).splitlines()[0]}")
+        time.sleep(1)  # Etsy membatasi 10 permintaan/detik; ini jauh di bawahnya
+
+
 def main():
     peng = tavily_client.baca_pengaturan()
     batas_uji = int(sys.argv[sys.argv.index("--batas") + 1]) if "--batas" in sys.argv else None
@@ -136,6 +166,8 @@ def main():
 
     hasil = {"ok": 0, "dilewati": 0, "gagal": 0}
     gagal = []
+    if not batas_uji:  # --batas = uji coba Tavily saja
+        kerjakan_etsy(peng, hasil, gagal)
     tavily_habis = False
     for item in pekerjaan:
         nama = "keyword baru" if item is None else f"{item[1]} | {item[0]}"

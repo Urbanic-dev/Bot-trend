@@ -70,6 +70,54 @@ CREATE TABLE IF NOT EXISTS log_pemakaian (
   pesan    TEXT                                              -- isi error kalau gagal
 );
 
+-- Angka permintaan yang kamu isi sendiri (statistik pencarian Etsy-mu, eRank, Alura, dll). Bukan dari bot.
+-- "sumber" wajib diisi: angka tanpa asal-usul tidak boleh masuk.
+CREATE TABLE IF NOT EXISTS permintaan_manual (
+  id          BIGSERIAL PRIMARY KEY,
+  dibuat_pada TIMESTAMPTZ NOT NULL DEFAULT now(),
+  tanggal     DATE NOT NULL,                                 -- tanggal data itu berlaku
+  keyword     TEXT NOT NULL,
+  platform    TEXT NOT NULL,
+  nilai       NUMERIC NOT NULL CHECK (nilai >= 0),
+  satuan      TEXT NOT NULL CHECK (btrim(satuan) <> ''),     -- mis. "pencarian/bulan" atau "indeks 0-100"
+  sumber      TEXT NOT NULL CHECK (btrim(sumber) <> ''),     -- mis. "Etsy Shop Stats", "eRank"
+  catatan     TEXT
+);
+CREATE INDEX IF NOT EXISTS permintaan_manual_idx ON permintaan_manual (keyword, platform, tanggal);
+
+-- Listing teratas per keyword dari API resmi Etsy (data nyata). views & favorit KUMULATIF sejak listing dibuat:
+-- yang berguna adalah selisihnya untuk listing yang sama (dihitung di hitung.py).
+CREATE TABLE IF NOT EXISTS etsy_listing (
+  id           BIGSERIAL PRIMARY KEY,
+  diambil_pada TIMESTAMPTZ NOT NULL DEFAULT now(),
+  tanggal      DATE NOT NULL,                                -- tanggal WIB
+  keyword      TEXT NOT NULL,
+  listing_id   BIGINT NOT NULL,
+  judul        TEXT,
+  url          TEXT,
+  harga        NUMERIC,
+  mata_uang    TEXT,
+  views        INT CHECK (views >= 0),
+  favorit      INT CHECK (favorit >= 0),
+  UNIQUE (tanggal, keyword, listing_id)
+);
+
+-- Daftar keyword yang disimpan pengguna (seperti "Keyword List" di eRank) dan ringkasannya per hari (riwayat tren).
+CREATE TABLE IF NOT EXISTS keyword_tersimpan (
+  keyword     TEXT PRIMARY KEY,
+  dibuat_pada TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS etsy_ringkasan (
+  tanggal        DATE NOT NULL,                              -- tanggal WIB
+  keyword        TEXT NOT NULL,
+  total_listing  BIGINT,                                     -- persaingan: listing aktif yang cocok di seluruh Etsy
+  views_per_hari NUMERIC,
+  favorit_tengah NUMERIC,
+  harga_tengah   NUMERIC,
+  n_listing      INT,
+  PRIMARY KEY (tanggal, keyword)
+);
+
 -- Kandidat keyword baru dari pencarian harian (belum tentu "naik": hanya disebut populer di sumbernya).
 CREATE TABLE IF NOT EXISTS keyword_baru (
   id         BIGSERIAL PRIMARY KEY,
@@ -182,6 +230,59 @@ def sudah_selesai_hari_ini(keyword, platform):
         ).fetchone()[0]
 
 
+def simpan_etsy(keyword, daftar):
+    """Simpan listing Etsy hari ini untuk satu keyword. Menjalankan ulang di hari yang sama MENGGANTI, tidak menggandakan."""
+    hari = hari_ini()
+    with koneksi() as c:
+        c.execute("DELETE FROM etsy_listing WHERE tanggal = %s AND keyword = %s", (hari, keyword))
+        with c.cursor() as cur:
+            cur.executemany(
+                "INSERT INTO etsy_listing (tanggal, keyword, listing_id, judul, url, harga, mata_uang, views, favorit) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT (tanggal, keyword, listing_id) DO NOTHING",
+                [(hari, keyword, x["listing_id"], x["judul"], x["url"], x["harga"], x["mata_uang"], x["views"], x["favorit"])
+                 for x in daftar])
+    return len(daftar)
+
+
+def daftar_keyword():
+    with koneksi() as c:
+        return [r[0] for r in c.execute("SELECT keyword FROM keyword_tersimpan ORDER BY dibuat_pada").fetchall()]
+
+
+def simpan_keyword(keyword, maks):
+    """Tambah ke daftar. Daftar yang penuh ditolak dengan pesan ramah; keyword yang sudah ada diabaikan."""
+    with koneksi() as c:
+        ada = c.execute("SELECT 1 FROM keyword_tersimpan WHERE keyword = %s", (keyword,)).fetchone()
+        if not ada and c.execute("SELECT count(*) FROM keyword_tersimpan").fetchone()[0] >= maks:
+            raise DbError(f"Daftar penuh ({maks} keyword). Hapus satu dulu.")
+        c.execute("INSERT INTO keyword_tersimpan (keyword) VALUES (%s) ON CONFLICT DO NOTHING", (keyword,))
+
+
+def hapus_keyword(daftar):
+    with koneksi() as c:
+        c.execute("DELETE FROM keyword_tersimpan WHERE keyword = ANY(%s)", (list(daftar),))
+
+
+def simpan_ringkasan(keyword, r):
+    """Simpan ringkasan hari ini (hasil hitung.ringkas_keyword). Menyimpan ulang di hari yang sama MENGGANTI."""
+    with koneksi() as c:
+        c.execute(
+            """INSERT INTO etsy_ringkasan (tanggal, keyword, total_listing, views_per_hari, favorit_tengah, harga_tengah, n_listing)
+               VALUES (%s, %s, %s, %s, %s, %s, %s)
+               ON CONFLICT (tanggal, keyword) DO UPDATE SET total_listing = EXCLUDED.total_listing,
+                 views_per_hari = EXCLUDED.views_per_hari, favorit_tengah = EXCLUDED.favorit_tengah,
+                 harga_tengah = EXCLUDED.harga_tengah, n_listing = EXCLUDED.n_listing""",
+            (hari_ini(), keyword, r["total"], r["views_per_hari"], r["favorit_tengah"], r["harga_tengah"], r["n"]))
+
+
+def riwayat_ringkasan(keywords):
+    """Semua ringkasan harian untuk keyword yang diminta: [(tanggal, keyword, total, views/hari, favorit, harga, n)]."""
+    with koneksi() as c:
+        return c.execute(
+            "SELECT tanggal, keyword, total_listing, views_per_hari, favorit_tengah, harga_tengah, n_listing "
+            "FROM etsy_ringkasan WHERE keyword = ANY(%s) ORDER BY tanggal", (list(keywords),)).fetchall()
+
+
 def simpan_keyword_baru(niche, daftar):
     """Simpan kandidat keyword baru (yang sama di hari yang sama diabaikan)."""
     with koneksi() as c:
@@ -191,6 +292,46 @@ def simpan_keyword_baru(niche, daftar):
                 "ON CONFLICT (tanggal, keyword) DO NOTHING",
                 (hari_ini(), niche, x["keyword"], x["sumber_url"], x["kutipan"]),
             )
+
+
+def tambah_permintaan(tanggal, keyword, platform, nilai, satuan, sumber, catatan=None):
+    """Simpan 1 angka permintaan manual. Sumber & satuan wajib; nilai tidak boleh negatif."""
+    if not (sumber or "").strip() or not (satuan or "").strip():
+        raise DbError("Sumber dan satuan wajib diisi: angka tanpa asal-usul tidak disimpan.")
+    if nilai is None or nilai < 0:
+        raise DbError("Angka tidak boleh kosong atau negatif.")
+    with koneksi() as c:
+        return c.execute(
+            "INSERT INTO permintaan_manual (tanggal, keyword, platform, nilai, satuan, sumber, catatan) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id",
+            (tanggal, keyword, platform, nilai, satuan.strip(), sumber.strip(), (catatan or "").strip() or None),
+        ).fetchone()[0]
+
+
+def impor_permintaan(tanggal, platform, satuan, sumber, baris):
+    """
+    Simpan banyak angka sekaligus (dari CSV Alura/eRank, dll). `baris` = [{"keyword":..., "nilai":...}].
+    Mengimpor ulang file yang sama di tanggal yang sama MENGGANTI angka lama, tidak menggandakan.
+    """
+    if not (sumber or "").strip() or not (satuan or "").strip():
+        raise DbError("Sumber dan satuan wajib diisi: angka tanpa asal-usul tidak disimpan.")
+    if not baris:
+        raise DbError("Tidak ada baris valid untuk disimpan.")
+    sumber, satuan = sumber.strip(), satuan.strip()
+    with koneksi() as c:  # semua disimpan sekaligus, atau batal semua kalau ada error
+        c.execute("DELETE FROM permintaan_manual WHERE tanggal = %s AND platform = %s AND satuan = %s AND sumber = %s "
+                  "AND keyword = ANY(%s)", (tanggal, platform, satuan, sumber, [b["keyword"] for b in baris]))
+        with c.cursor() as cur:
+            cur.executemany(
+                "INSERT INTO permintaan_manual (tanggal, keyword, platform, nilai, satuan, sumber, catatan) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                [(tanggal, b["keyword"], platform, b["nilai"], satuan, sumber, "impor CSV") for b in baris])
+    return len(baris)
+
+
+def hapus_permintaan(id_baris):
+    with koneksi() as c:
+        c.execute("DELETE FROM permintaan_manual WHERE id = %s", (id_baris,))
 
 
 def lihat_isi(batas=10):
