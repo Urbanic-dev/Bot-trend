@@ -49,3 +49,114 @@ r2 = ringkasan(snap2, lst2, TREN).iloc[0]
 assert r2["label_7"] == "data kurang" and r2["persen_7"] is None
 
 print("Semua perhitungan LOLOS.")
+
+# --- penjualan baru dari angka "terjual" (produk yang SAMA di dua hari)
+from hitung import penjualan_harian, ringkasan_terjual
+
+TREN["min_produk_cocok"] = 3
+rs, rl = [], []
+
+
+def snapv(sid, tgl, produk):  # produk = {judul: terjual}
+    rs.append({"id": sid, "tanggal": tgl, "keyword": "k", "platform": "vgen"})
+    for j, t in produk.items():
+        rl.append({"snapshot_id": sid, "judul": j, "terjual": t})
+
+
+snapv(1, hari, {"A": 100, "B": 200, "C": 300, "D": 50, "E": 500, "BARU": 7})
+snapv(2, hari - pd.Timedelta(days=7), {"A": 90, "B": 190, "C": 280, "D": 50, "E": 600})  # E turun (salah baca) -> dibuang
+snapv(3, hari - pd.Timedelta(days=30), {"A": 10, "B": 20})                                  # hanya 2 produk cocok -> data kurang
+sv, lv = pd.DataFrame(rs), pd.DataFrame(rl)
+t = ringkasan_terjual(sv, lv, TREN).iloc[0]
+assert t["n_produk"] == 6 and t["total_terjual"] == 1157
+assert t["baru_7"] == 10 + 10 + 20 + 0 and t["cocok_7"] == 4 and t["hari_7"] == 7   # A,B,C,D; E dibuang; BARU tidak ada di hari lama
+assert t["baru_30"] is None and t["cocok_30"] == 2                                  # cocok < 3 -> tidak dihitung
+
+h = penjualan_harian(sv, lv, "k", "vgen", TREN)
+assert len(h) == 0   # jarak antar snapshot 23 dan 7 hari (> 3 hari): tidak ada titik harian
+
+rs2, rl2 = [], []
+rs, rl = rs2, rl2
+snapv(1, hari - pd.Timedelta(days=2), {"A": 100, "B": 100, "C": 100})
+snapv(2, hari, {"A": 110, "B": 110, "C": 120})
+h = penjualan_harian(pd.DataFrame(rs2), pd.DataFrame(rl2), "k", "vgen", TREN)
+assert len(h) == 1 and h["nilai"].iloc[0] == 40 / 2 and h["n"].iloc[0] == 3   # 40 penjualan baru / 2 hari
+print("Perhitungan penjualan baru LOLOS.")
+
+# --- angka permintaan manual: parsing, impor CSV, peringkat
+from hitung import baca_csv_permintaan, ke_angka, peringkat_permintaan
+
+assert ke_angka("1,234") == 1234 and ke_angka("1.5K") == 1500 and ke_angka("2M") == 2_000_000 and ke_angka(12) == 12
+assert ke_angka("<10") is None and ke_angka("-") is None and ke_angka("N/A") is None and ke_angka(None) is None
+assert ke_angka("-5") is None  # volume tidak boleh negatif
+
+csv = pd.DataFrame({"Keyword": ["VTuber Model", "pngtuber", "vtuber model", "bad", "", "emotes"],
+                    "Volume": ["1,200", "3.5K", "999", "N/A", "50", "<10"]})
+baris, lewat = baca_csv_permintaan(csv, "Keyword", "Volume")
+assert [(b["keyword"], b["nilai"]) for b in baris] == [("vtuber model", 1200), ("pngtuber", 3500)]
+assert lewat == 4   # kembar, angka tak terbaca, keyword kosong, "<10"
+
+man = pd.DataFrame([
+    {"keyword": "a", "platform": "etsy", "nilai": 100, "satuan": "u", "sumber": "Alura", "tanggal": pd.Timestamp("2026-11-01")},
+    {"keyword": "a", "platform": "etsy", "nilai": 150, "satuan": "u", "sumber": "Alura", "tanggal": pd.Timestamp("2026-11-20")},
+    {"keyword": "b", "platform": "etsy", "nilai": 400, "satuan": "u", "sumber": "Alura", "tanggal": pd.Timestamp("2026-11-20")},
+    {"keyword": "c", "platform": "etsy", "nilai": 9999, "satuan": "u", "sumber": "eRank", "tanggal": pd.Timestamp("2026-11-20")},  # sumber lain: tidak dicampur
+])
+pr = peringkat_permintaan(man, "Alura", "etsy", "u")
+assert list(pr["keyword"]) == ["b", "a"] and pr["nilai"].tolist() == [400, 150]
+assert pr.loc[1, "sebelumnya"] == 100 and round(pr.loc[1, "persen"]) == 50 and pd.isna(pr.loc[0, "persen"])
+print("Peringkat permintaan LOLOS.")
+
+# --- minat Etsy: selisih views/favorit untuk LISTING YANG SAMA
+from hitung import ringkasan_etsy
+from etsy_client import rapikan
+
+assert rapikan({"listing_id": 1, "price": {"amount": 11250, "divisor": 100, "currency_code": "USD"},
+                "views": 5, "num_favorers": 2})["harga"] == 112.5   # harga = amount / divisor
+
+T = {"min_produk_cocok": 3, "toleransi_hari_7": 1, "toleransi_hari_30": 3}
+d0, d7 = pd.Timestamp("2026-11-21"), pd.Timestamp("2026-11-28")
+def e(tgl, kw, lid, v, f):
+    return {"tanggal": tgl, "keyword": kw, "listing_id": lid, "views": v, "favorit": f}
+rows = [e(d0, "k", i, 100, 10) for i in (1, 2, 3, 4)] + [e(d7, "k", i, 100 + 10 * i, 10 + i) for i in (1, 2, 3, 4)]
+rows += [e(d7, "k", 99, 5000, 500)]                      # listing baru: tidak ada pembandingnya -> tidak dihitung
+rows += [e(d0, "sedikit", 1, 1, 1), e(d7, "sedikit", 1, 9, 2)]   # hanya 1 listing cocok -> data kurang
+r = ringkasan_etsy(pd.DataFrame(rows), T).set_index("keyword")
+assert r.loc["k", "views_7"] == 100 and r.loc["k", "favorit_7"] == 10 and r.loc["k", "cocok_7"] == 4 and r.loc["k", "hari_7"] == 7
+assert r.loc["k", "n_listing"] == 5 and r.loc["k", "views_total"] == 100 * 4 + 100 + 5000
+assert pd.isna(r.loc["k", "views_30"])                   # tidak ada data ~30 hari lalu
+assert pd.isna(r.loc["sedikit", "views_7"]) and r.loc["sedikit", "cocok_7"] == 1
+rows2 = [e(d0, "k", i, 100, 10) for i in (1, 2, 3)] + [e(d7, "k", 1, 90, 10)] + [e(d7, "k", i, 150, 12) for i in (2, 3)]
+r2 = ringkasan_etsy(pd.DataFrame(rows2), T).set_index("keyword")
+assert pd.isna(r2.loc["k", "views_7"]) and r2.loc["k", "cocok_7"] == 2   # views turun = salah baca, dibuang
+print("Minat Etsy LOLOS.")
+
+# --- cek keyword: views per hari & label populer
+from hitung import label_populer, views_per_hari
+
+DAY = 86400
+now = 1_800_000_000
+tua = [{"views": 1000, "dibuat": now - 100 * DAY} for _ in range(5)]        # 10 views/hari
+assert round(views_per_hari(tua, now), 6) == 10
+assert views_per_hari(tua[:4], now) is None                                  # kurang dari 5 listing -> data kurang
+baru = [{"views": 50, "dibuat": now - 5 * DAY} for _ in range(5)]            # terlalu baru -> dibuang
+assert views_per_hari(baru, now) is None
+assert views_per_hari([{"views": None, "dibuat": now - 100 * DAY}] * 5, now) is None
+assert label_populer(10, [1, 2, 3])[0] == "populer"                          # di atas 3 dari 3
+assert label_populer(2.5, [1, 2, 3])[0] == "populer"                         # di atas 2 dari 3 = tepat 2/3 -> populer
+assert label_populer(1.5, [1, 2, 3])[0] == "sedang" and label_populer(0.5, [1, 2, 3])[0] == "kurang populer"
+assert label_populer(5, [1, 2])[0] == "data kurang" and label_populer(None, [1, 2, 3])[0] == "data kurang"
+print("Cek keyword LOLOS.")
+
+# --- ringkasan keyword & tag terkait
+from hitung import ringkas_keyword, tag_terkait
+
+dl = [{"views": 1000, "dibuat": now - 100 * DAY, "favorit": f, "harga": h, "mata_uang": mu, "tags": tg}
+      for f, h, mu, tg in [(10, 5.0, "USD", ["Vtuber", "pngtuber", "Anime"]), (20, 15.0, "USD", ["vtuber", "anime "]),
+                           (30, 99.0, "EUR", ["vtuber"]), (40, None, "USD", []), (50, 10.0, "USD", None)]]
+rk = ringkas_keyword(12345, dl, now)
+assert rk["total"] == 12345 and rk["n"] == 5 and rk["favorit_tengah"] == 30 and rk["harga_tengah"] == 10   # EUR & harga kosong tidak dihitung
+assert round(rk["views_per_hari"], 6) == 10
+assert tag_terkait(dl, "PNGTuber") == [("vtuber", 3), ("anime", 2)]   # huruf besar/spasi disamakan, tag = keyword dibuang
+assert ringkas_keyword(None, [], now) == {"total": None, "views_per_hari": None, "n": 0, "favorit_tengah": None, "harga_tengah": None}
+print("Ringkasan keyword LOLOS.")
